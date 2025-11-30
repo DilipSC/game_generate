@@ -1,11 +1,11 @@
-var config = {
+var gameConfig = {
     type: Phaser.AUTO,
     width: 800,
     height: 600,
     physics: {
         default: 'arcade',
         arcade: {
-            gravity: { y: 300 },
+            gravity: { y: 0 },
             debug: false
         }
     },
@@ -13,233 +13,266 @@ var config = {
         preload: preload,
         create: create,
         update: update
-    }
+    },
+    parent: 'game-container'
 };
 
-var game = new Phaser.Game(config);
+// Define constants for the game
+var INITIAL_MIN_NUMBER = 1;
+var INITIAL_MAX_NUMBER = 100;
+var MAX_GUESSES = 7; // log2(100) is approx 6.64, so 7 is a typical max for 1-100 range
 
+var NUMBER_LINE_Y = 450;
+var NUMBER_LINE_START_X = 100;
+var NUMBER_LINE_END_X = 700;
+var NUMBER_LINE_WIDTH = NUMBER_LINE_END_X - NUMBER_LINE_START_X;
+
+// Game state variables
 var player;
-var platforms;
 var cursors;
-var items;
-var popZone;
-var popKey;
+var spaceKey;
 
-var currentStack = [];
-var targetStack = ['red', 'yellow', 'red', 'green']; // Define the target stack for winning
-var stackDisplayGraphics = [];
-var MAX_STACK_SIZE = 5;
+var gameGraphics; // For generating textures
+var numberLineGraphics; // For drawing dynamic elements like the number line and range
 
-var currentStackText;
-var targetStackText;
-var infoText;
-var popZoneActive = false;
-var gameOver = false;
+var targetNumber;
+var currentMin;
+var currentMax;
+var guessCount;
+var currentGuess;
 
+var feedbackText;
+var guessCountText;
+var rangeText;
+var currentGuessText;
+var statusText; // For Win/Lose messages
+
+var gameState = 'PLAYING'; // 'PLAYING', 'WIN', 'LOSE'
+
+// Helper function to map a number in the game's range to an X coordinate on screen
+function numberToX(number) {
+    // Ensure number is within the overall game range for calculation
+    var clampedNumber = Phaser.Math.Clamp(number, INITIAL_MIN_NUMBER, INITIAL_MAX_NUMBER);
+    return Phaser.Math.Linear(
+        NUMBER_LINE_START_X,
+        NUMBER_LINE_END_X,
+        (clampedNumber - INITIAL_MIN_NUMBER) / (INITIAL_MAX_NUMBER - INITIAL_MIN_NUMBER)
+    );
+}
+
+// Helper function to map an X coordinate on screen to a number in the game's range
+function xToNumber(x) {
+    // Ensure X is within the number line bounds
+    var clampedX = Phaser.Math.Clamp(x, NUMBER_LINE_START_X, NUMBER_LINE_END_X);
+    return Math.round(Phaser.Math.Linear(
+        INITIAL_MIN_NUMBER,
+        INITIAL_MAX_NUMBER,
+        (clampedX - NUMBER_LINE_START_X) / NUMBER_LINE_WIDTH
+    ));
+}
+
+// Game Scene: preload()
 function preload() {
-    // Generate player texture (blue square)
-    this.add.graphics()
-        .fillStyle(0x0000ff, 1) // Blue
-        .fillRect(0, 0, 32, 32)
-        .generateTexture('player', 32, 32);
+    // Create textures using graphics.generateTexture()
+    gameGraphics = this.add.graphics();
 
-    // Generate ground/platform texture (dark green rectangle)
-    this.add.graphics()
-        .fillStyle(0x006400, 1) // Dark Green
-        .fillRect(0, 0, 64, 32)
-        .generateTexture('ground', 64, 32);
+    // Player texture (red square 32x32)
+    gameGraphics.fillStyle(0xff0000, 1);
+    gameGraphics.fillRect(0, 0, 32, 32);
+    gameGraphics.generateTexture('player_texture', 32, 32);
+    gameGraphics.clear(); // Clear graphics for the next texture
 
-    // Generate item textures (colored squares)
-    this.add.graphics()
-        .fillStyle(0xff0000, 1) // Red
-        .fillRect(0, 0, 24, 24)
-        .generateTexture('item_red', 24, 24);
-
-    this.add.graphics()
-        .fillStyle(0x00ff00, 1) // Green
-        .fillRect(0, 0, 24, 24)
-        .generateTexture('item_green', 24, 24);
-
-    this.add.graphics()
-        .fillStyle(0xffff00, 1) // Yellow
-        .fillRect(0, 0, 24, 24)
-        .generateTexture('item_yellow', 24, 24);
-
-    // Generate pop zone texture (purple rectangle)
-    this.add.graphics()
-        .fillStyle(0x800080, 1) // Purple
-        .fillRect(0, 0, 96, 32)
-        .generateTexture('popzone', 96, 32);
+    // Dark overlay texture for win/lose screens
+    gameGraphics.fillStyle(0x000000, 0.7);
+    gameGraphics.fillRect(0, 0, gameConfig.width, gameConfig.height);
+    gameGraphics.generateTexture('dark_overlay', gameConfig.width, gameConfig.height);
+    gameGraphics.clear(); // Clear graphics
 }
 
+// Game Scene: create()
 function create() {
-    // Platforms group
-    platforms = this.physics.add.staticGroup();
+    // Initialize game state variables
+    targetNumber = Phaser.Math.Between(INITIAL_MIN_NUMBER, INITIAL_MAX_NUMBER);
+    currentMin = INITIAL_MIN_NUMBER;
+    currentMax = INITIAL_MAX_NUMBER;
+    guessCount = 0;
+    currentGuess = 0;
+    gameState = 'PLAYING';
 
-    // Ground
-    platforms.create(400, 580, 'ground').setScale(12, 1).refreshBody();
+    // Background color
+    this.cameras.main.setBackgroundColor('#2d2d2d');
 
-    // Some ledges
-    platforms.create(150, 450, 'ground');
-    platforms.create(650, 450, 'ground');
-    platforms.create(300, 300, 'ground');
-    platforms.create(500, 180, 'ground');
+    // Graphics object for drawing the number line and current valid range
+    numberLineGraphics = this.add.graphics();
 
-    // Player
-    player = this.physics.add.sprite(100, 450, 'player');
-    player.setBounce(0.2);
+    // Draw the full initial number line background
+    numberLineGraphics.lineStyle(2, 0xaaaaaa, 1);
+    numberLineGraphics.beginPath();
+    numberLineGraphics.moveTo(NUMBER_LINE_START_X, NUMBER_LINE_Y);
+    numberLineGraphics.lineTo(NUMBER_LINE_END_X, NUMBER_LINE_Y);
+    numberLineGraphics.strokePath();
+
+    // Player sprite
+    // Initial position in the middle of the number line
+    player = this.physics.add.sprite(
+        numberToX(Math.floor((INITIAL_MIN_NUMBER + INITIAL_MAX_NUMBER) / 2)),
+        NUMBER_LINE_Y,
+        'player_texture'
+    );
     player.setCollideWorldBounds(true);
+    player.body.setAllowGravity(false);
 
-    // Pop Zone
-    popZone = this.physics.add.staticGroup();
-    popZone.create(700, 500, 'popzone').refreshBody();
-
-    // Items to collect
-    items = this.physics.add.group({
-        collideWorldBounds: true,
-        bounceX: 0.2,
-        bounceY: 0.2
-    });
-
-    items.create(150, 100, 'item_red').setData('itemType', 'red');
-    items.create(500, 100, 'item_yellow').setData('itemType', 'yellow');
-    items.create(300, 200, 'item_green').setData('itemType', 'green');
-    items.create(650, 350, 'item_red').setData('itemType', 'red');
-    items.create(100, 350, 'item_yellow').setData('itemType', 'yellow');
-    items.create(450, 400, 'item_green').setData('itemType', 'green');
-    
-    // Physics colliders
-    this.physics.add.collider(player, platforms);
-    this.physics.add.collider(items, platforms);
-    this.physics.add.overlap(player, items, collectItem, null, this);
-    this.physics.add.overlap(player, popZone, function() { popZoneActive = true; }, null, this);
-
-    // Input Cursors
+    // Input setup
     cursors = this.input.keyboard.createCursorKeys();
-    popKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.S);
+    spaceKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
 
-    // UI Elements
-    infoText = this.add.text(10, 10, 'Collect items to push them onto the stack.\nStand on purple and press \'S\' to pop.', { fontSize: '16px', fill: '#fff' });
+    // UI Text elements
+    var textStyle = { fontSize: '24px', fill: '#ffffff' };
+    rangeText = this.add.text(50, 50, 'Range: [' + currentMin + ' - ' + currentMax + ']', textStyle);
+    currentGuessText = this.add.text(50, 90, 'Guess: ' + currentGuess, textStyle);
+    feedbackText = this.add.text(50, 130, 'Move the player and press SPACE to guess!', { fontSize: '24px', fill: '#ffff00' });
+    guessCountText = this.add.text(50, 170, 'Guesses: ' + guessCount + ' / ' + MAX_GUESSES, textStyle);
 
-    this.add.text(600, 10, 'Target Stack:', { fontSize: '16px', fill: '#fff' });
-    targetStackText = this.add.text(600, 30, formatStack(targetStack), { fontSize: '16px', fill: '#0f0' });
-
-    this.add.text(600, 100, 'Current Stack:', { fontSize: '16px', fill: '#fff' });
-    currentStackText = this.add.text(600, 120, formatStack(currentStack), { fontSize: '16px', fill: '#00f' });
-
-    // Initial visual stack display (empty)
-    updateStackDisplay(this);
+    // Status text for win/lose
+    statusText = this.add.text(gameConfig.width / 2, gameConfig.height / 2, '', { fontSize: '48px', fill: '#00ff00', align: 'center' }).setOrigin(0.5).setDepth(100);
+    statusText.setVisible(false); // Hidden initially
 }
 
+// Game Scene: update()
 function update() {
-    if (gameOver) {
+    if (gameState !== 'PLAYING') {
+        // Stop all movement and actions if game is not playing
+        player.body.setVelocityX(0);
         return;
     }
 
     // Player movement
+    player.body.setVelocityX(0);
+    var playerSpeed = 200;
+
     if (cursors.left.isDown) {
-        player.setVelocityX(-160);
+        player.body.setVelocityX(-playerSpeed);
     } else if (cursors.right.isDown) {
-        player.setVelocityX(160);
-    } else {
-        player.setVelocityX(0);
+        player.body.setVelocityX(playerSpeed);
     }
 
-    if (cursors.up.isDown && player.body.touching.down) {
-        player.setVelocityY(-330);
+    // Clamp player position to the current valid number range on screen
+    var minXAllowed = numberToX(currentMin);
+    var maxXAllowed = numberToX(currentMax);
+    player.x = Phaser.Math.Clamp(player.x, minXAllowed, maxXAllowed);
+
+    // Update current guess based on player's X position
+    currentGuess = xToNumber(player.x);
+    currentGuessText.setText('Guess: ' + currentGuess);
+
+    // Check for guess input (only on key down, not held)
+    if (Phaser.Input.Keyboard.JustDown(spaceKey)) {
+        makeGuess(this); // Pass scene reference
     }
 
-    // Pop action
-    if (popZoneActive && Phaser.Input.Keyboard.JustDown(popKey)) {
-        popItem(this);
-    }
-    
-    popZoneActive = false; // Reset for next frame, will be set true by overlap if player is in zone
+    // Update UI text for range and guess count
+    rangeText.setText('Range: [' + currentMin + ' - ' + currentMax + ']');
+    guessCountText.setText('Guesses: ' + guessCount + ' / ' + MAX_GUESSES);
 
-    checkWinLose(this);
+    // Redraw the current valid range on the number line
+    numberLineGraphics.clear();
+    // Full line (background)
+    numberLineGraphics.lineStyle(2, 0xaaaaaa, 1);
+    numberLineGraphics.beginPath();
+    numberLineGraphics.moveTo(NUMBER_LINE_START_X, NUMBER_LINE_Y);
+    numberLineGraphics.lineTo(NUMBER_LINE_END_X, NUMBER_LINE_Y);
+    numberLineGraphics.strokePath();
+
+    // Current active range (thicker green line)
+    numberLineGraphics.lineStyle(4, 0x00ff00, 1);
+    numberLineGraphics.beginPath();
+    numberLineGraphics.moveTo(minXAllowed, NUMBER_LINE_Y);
+    numberLineGraphics.lineTo(maxXAllowed, NUMBER_LINE_Y);
+    numberLineGraphics.strokePath();
 }
 
-function collectItem(player, item) {
-    if (gameOver) return;
-
-    if (currentStack.length >= MAX_STACK_SIZE) {
-        setGameOver(this, 'GAME OVER: Stack Overflow! Max stack size is ' + MAX_STACK_SIZE + '.');
+function makeGuess(scene) {
+    if (gameState !== 'PLAYING') {
         return;
     }
 
-    item.disableBody(true, true);
-    currentStack.push(item.getData('itemType'));
-    updateStackDisplay(this);
-    currentStackText.setText(formatStack(currentStack));
-}
+    guessCount++;
 
-function popItem(scene) {
-    if (gameOver) return;
-
-    if (currentStack.length === 0) {
-        setGameOver(scene, 'GAME OVER: Stack Underflow! Cannot pop from an empty stack.');
-        return;
+    if (currentGuess === targetNumber) {
+        feedbackText.setText('Correct! The number was ' + targetNumber + '!');
+        feedbackText.setColor('#00ff00'); // Green for correct
+        winGame(scene);
+    } else if (currentGuess < targetNumber) {
+        feedbackText.setText('Too Low! Search higher.');
+        feedbackText.setColor('#ff0000'); // Red for incorrect
+        currentMin = Math.max(currentMin, currentGuess + 1); // Update min range
+        // Move player slightly to the right of the guessed number if it's too low
+        player.x = numberToX(currentMin);
+    } else { // currentGuess > targetNumber
+        feedbackText.setText('Too High! Search lower.');
+        feedbackText.setColor('#ff0000'); // Red for incorrect
+        currentMax = Math.min(currentMax, currentGuess - 1); // Update max range
+        // Move player slightly to the left of the guessed number if it's too high
+        player.x = numberToX(currentMax);
     }
 
-    currentStack.pop();
-    updateStackDisplay(scene);
-    currentStackText.setText(formatStack(currentStack));
-}
-
-function updateStackDisplay(scene) {
-    // Clear previous stack visuals
-    stackDisplayGraphics.forEach(graphic => graphic.destroy());
-    stackDisplayGraphics = [];
-
-    // Draw current stack from bottom up
-    var startX = 650;
-    var startY = 550;
-    var itemHeight = 30; // Height of stack item visual
-
-    for (var i = 0; i < currentStack.length; i++) {
-        var itemType = currentStack[i];
-        var itemImage = scene.add.image(startX, startY - (i * itemHeight), 'item_' + itemType);
-        itemImage.setOrigin(0.5, 0.5);
-        stackDisplayGraphics.push(itemImage);
-    }
-}
-
-function formatStack(stack) {
-    if (stack.length === 0) {
-        return '[Empty]';
-    }
-    // Display stack contents from bottom to top
-    return 'Bottom -> ' + stack.join(' -> ') + ' <- Top';
-}
-
-function setGameOver(scene, message) {
-    gameOver = true;
-    scene.physics.pause();
-    player.setTint(0xff0000); // Player turns red
-    infoText.setText(message + '\nRefresh browser to play again.');
-    infoText.setColor('#ff0000');
-}
-
-function checkWinLose(scene) {
-    if (gameOver) {
-        return;
-    }
-
-    if (currentStack.length === targetStack.length) {
-        var match = true;
-        for (var i = 0; i < currentStack.length; i++) {
-            if (currentStack[i] !== targetStack[i]) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
-            // Win condition
-            gameOver = true;
-            scene.physics.pause();
-            player.setTint(0x00ff00); // Player turns green
-            infoText.setText('YOU WIN! Stack successfully matched!\nRefresh browser to play again.');
-            infoText.setColor('#00ff00');
+    // Check for lose condition (too many guesses)
+    if (guessCount >= MAX_GUESSES && gameState === 'PLAYING') {
+        if (currentGuess !== targetNumber) { // Only lose if current guess is wrong
+            loseGame(scene);
         }
     }
+
+    // Check for an impossible state (player has narrowed the range beyond the target)
+    if (currentMin > currentMax && gameState === 'PLAYING') {
+        loseGame(scene, "You narrowed the range past the target!");
+    }
 }
+
+function winGame(scene) {
+    gameState = 'WIN';
+    player.body.setVelocityX(0); // Stop player
+    statusText.setText('YOU WIN!\nThe number was ' + targetNumber + '!');
+    statusText.setColor('#00ff00');
+    statusText.setVisible(true);
+    scene.add.sprite(gameConfig.width / 2, gameConfig.height / 2, 'dark_overlay').setOrigin(0.5).setDepth(99);
+    statusText.setDepth(100); // Ensure text is on top of overlay
+
+    // Hide other UI elements
+    feedbackText.setVisible(false);
+    rangeText.setVisible(false);
+    currentGuessText.setVisible(false);
+    guessCountText.setVisible(false);
+
+    // Disable further input
+    spaceKey.disable();
+    cursors.left.enabled = false;
+    cursors.right.enabled = false;
+}
+
+function loseGame(scene, message) {
+    if (message === undefined) {
+        message = 'You ran out of guesses!';
+    }
+    gameState = 'LOSE';
+    player.body.setVelocityX(0); // Stop player
+    statusText.setText('GAME OVER!\n' + message + '\nThe number was ' + targetNumber + '.');
+    statusText.setColor('#ff0000');
+    statusText.setVisible(true);
+    scene.add.sprite(gameConfig.width / 2, gameConfig.height / 2, 'dark_overlay').setOrigin(0.5).setDepth(99);
+    statusText.setDepth(100); // Ensure text is on top of overlay
+
+    // Hide other UI elements
+    feedbackText.setVisible(false);
+    rangeText.setVisible(false);
+    currentGuessText.setVisible(false);
+    guessCountText.setVisible(false);
+
+    // Disable further input
+    spaceKey.disable();
+    cursors.left.enabled = false;
+    cursors.right.enabled = false;
+}
+
+// Start the game
+new Phaser.Game(gameConfig);
