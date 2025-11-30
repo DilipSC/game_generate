@@ -1,6 +1,15 @@
 import os
 import textwrap
 import google.generativeai as genai
+from flask import Flask, request, jsonify, send_from_directory
+from flask_cors import CORS
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
+
+app = Flask(__name__)
+CORS(app)
 
 # --------- CONFIG ---------
 GEMINI_MODEL_NAME = "gemini-2.5-flash"  # or "gemini-1.5-flash" if needed
@@ -40,6 +49,7 @@ RULES (MUST FOLLOW EXACTLY):
 6. Code must be directly usable like:
    <script src="https://cdn.jsdelivr.net/npm/phaser@3/dist/phaser.js"></script>
    <script src="phaser_game.js"></script>
+7. Dont make errors so please review the code.
 
 The game should:
 - Match the idea: "{game_idea}"
@@ -54,7 +64,7 @@ Return ONLY the complete JS code for the game.
 
 def configure_gemini():
     """Configure Gemini client from environment variable."""
-    # api_key = ""
+    api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError(
             "GEMINI_API_KEY is not set.\n"
@@ -105,40 +115,91 @@ def save_html(title: str = "Phaser Game"):
         f.write(html)
 
 
-def main():
-    game_idea = ask_user()
+@app.route('/api/generate', methods=['POST'])
+def generate_game():
+    """API endpoint to generate a game based on the idea."""
+    data = request.get_json()
+    
+    if not data or 'game_idea' not in data:
+        return jsonify({'error': 'game_idea is required'}), 400
+    
+    game_idea = data['game_idea'].strip() or "simple platformer collecting coins"
     prompt = build_prompt(game_idea)
 
-    print("\n🧠 Generating Phaser 3 script with Gemini...")
+    print(f"\n🧠 Generating Phaser 3 script for: {game_idea}")
+    
     try:
         configure_gemini()
     except RuntimeError as e:
-        print("\n[CONFIG ERROR]")
-        print(e)
-        return
+        return jsonify({'error': str(e)}), 500
 
     try:
         js_code = call_model(prompt)
     except Exception as e:
-        print("\n[API ERROR] Failed to call Gemini:")
-        print(e)
-        return
+        return jsonify({'error': f'API error: {str(e)}'}), 500
 
     if not js_code:
-        print("\n[ERROR] Model returned empty code.")
-        return
+        return jsonify({'error': 'Model returned empty code'}), 500
 
-    save_js(js_code)
-    save_html(title=game_idea[:40] or "Phaser Game")
+    print(f"✅ Generated game for: {game_idea}")
+    
+    # Return the complete HTML with embedded JS
+    html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8" />
+    <title>{game_idea[:40] or "Phaser Game"}</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3/dist/phaser.js"></script>
+</head>
+<body style="margin:0; padding:0; background:#111;">
+    <script>
+{js_code}
+    </script>
+</body>
+</html>
+"""
+    
+    return html, 200, {'Content-Type': 'text/html'}
 
-    print(f"\n✅ Generated files:")
-    print(f"   - {OUTPUT_JS_FILE}")
-    print(f"   - {OUTPUT_HTML_FILE}\n")
 
-    print("🔍 Preview of JS (first 30 lines):\n")
-    for i, line in enumerate(js_code.splitlines()[:30], start=1):
-        print(f"{i:02d}: {line}")
+@app.route('/', methods=['GET'])
+def home():
+    """Home page with usage instructions."""
+    return """<!DOCTYPE html>
+<html>
+<head>
+    <title>Phaser Game Generator API</title>
+    <style>
+        body { font-family: Arial, sans-serif; max-width: 800px; margin: 50px auto; padding: 20px; }
+        code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; }
+        pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+    </style>
+</head>
+<body>
+    <h1>🎮 Phaser Game Generator API</h1>
+    <p>Generate custom Phaser 3 games using AI!</p>
+    
+    <h2>Usage:</h2>
+    <pre><code>POST /api/generate
+Content-Type: application/json
+
+{
+  "game_idea": "space shooter with asteroids"
+}</code></pre>
+    
+    <p>The API will return a complete HTML page with your generated game embedded.</p>
+    
+    <h2>Health Check:</h2>
+    <p>GET <a href="/health">/health</a></p>
+</body>
+</html>"""
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    """Health check endpoint."""
+    return jsonify({'status': 'healthy'})
 
 
 if __name__ == "__main__":
-    main()
+    app.run(debug=True, host='0.0.0.0', port=5001)
